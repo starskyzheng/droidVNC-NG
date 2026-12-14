@@ -31,9 +31,12 @@ normal class of the app (`net.christianbeier.droidvnc_ng.root.RootDaemon`) and i
    `EACCES` for uid 0 (magisk domain), uid 1000, 2000 and 10000 alike unless the process is in
    group 3003. `setenforce 0` is refused (`Invalid argument`) and `magiskpolicy --live` fails
    (`failed to load policy`), so the process has to *have* the group instead. The launcher
-   therefore uses `su -g 1000 -G 3003 -G 3004 1000 -c ...` and needs no SELinux change at all.
-   (`Process.setgroups()` cannot be used instead: Android's `libcore.io.BlockGuardOs` has no
-   `setgroups` wrapper.)
+   probes the installed `su` and uses `su -g 1000 -G 3003 -G 3004 1000 -c ...` when it supports
+   the group flags (Magisk, KernelSU, APatch), which needs no SELinux change at all. On an
+   older `su` that only offers `su -c` (SuperSU, AOSP su), the daemon starts as root and drops
+   to uid 1000 itself, with the supplementary groups set through a small JNI `setgroups()`
+   helper (`android.system.Os` has no `setgroups`). Candidate `su` paths are `su` in `PATH`,
+   `/system/bin/su`, `/system/xbin/su`, `/sbin/su` and `/su/bin/su`.
 3. **`/data/adb` is not traversable for uid 1000** (0700), hence the runtime directory is
    `/data/local/tmp/droidvnc-root`.
 4. **`app_process` only sees `classes.dex` of an APK.** The app is multidexed and D8 does not
@@ -43,8 +46,19 @@ normal class of the app (`net.christianbeier.droidvnc_ng.root.RootDaemon`) and i
    `No pending exception expected: java.lang.ClassNotFoundException` as soon as the class moves
    to a secondary dex file.
 5. **`/data/app/*/lib` is not traversable for uid 1000** and an `app_process` process has no
-   `AssetManager` for this package, so the native lib and the noVNC assets are extracted out of
-   the installed APK by a short root-only `prepare` run before the server starts.
+   `AssetManager` for this package, so the native lib and the noVNC assets are prepared by a
+   short root-only `prepare` run before the server starts. The lib is copied from
+   `ApplicationInfo.nativeLibraryDir` when present (also covers split APKs) and otherwise
+   extracted from `lib/<abi>/libdroidvnc-ng.so` in the APK; the ABI candidates come from
+   `Build.SUPPORTED_ABIS` filtered by the process bitness and the ELF class of the extracted
+   lib is checked. `--pkg=<package>` selects the APK of a renamed/applicationIdSuffix build.
+6. **Display changes rebuild the stream.** `RootDaemon` registers a
+   `DisplayManager.DisplayListener`; when the default display's size or density changes it
+   releases the old `VirtualDisplay`/`ImageReader`, allocates a new framebuffer via
+   `vncNewFramebuffer()` and updates the framed coordinates in `RootInput`.
+7. **Version coverage.** The uid 1000 mirroring-VirtualDisplay bypass was verified in AOSP
+   10, 12, 13 and 14 sources (Android 10 tested on the V10); older releases and vendor
+   modifications are untested.
 
 ## Build
 
@@ -100,14 +114,15 @@ Without `?port=5900` the page therefore tries `ws://<device>:5800/websockify` an
 
 ## Limitations
 
-* Rotation: the framebuffer geometry is fixed at startup. After a rotation the stream stays at
-  the old size with the content scaled; restart the server to pick up the new geometry.
+* Rotation / resolution changes: handled by the display listener, but a client may briefly see
+  the old geometry while the framebuffer is rebuilt.
 * The screen is kept on with a `SCREEN_BRIGHT_WAKE_LOCK`; there is no "screen off" mode yet.
 * `RootInput` maps the common X11 keysyms (ASCII, modifiers, F1-F12, arrows, keypad, a few named
   keys) and passes printable ASCII through `KeyCharacterMap`. Non-ASCII keysyms, IME composition
   and hardware-specific keys are not handled.
 * One client at a time is fine; the server shares one framebuffer for all clients.
-* Only the `arm64-v8a` ABI is prepared.
+* 32-bit and 64-bit ABIs are selected per process. `arm64-v8a` is the only ABI tested on a
+  device; x86/x86_64/armeabi-v7a builds are supported by the same code but untested.
 
 ## Uninstall
 

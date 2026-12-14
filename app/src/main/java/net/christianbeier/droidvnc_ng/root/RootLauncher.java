@@ -67,6 +67,15 @@ public final class RootLauncher {
     private static final String BASE_DIR = "/data/local/tmp/droidvnc-root";
     private static final String DAEMON_CLASS = "net.christianbeier.droidvnc_ng.root.RootDaemon";
     private static final Pattern DEX_ENTRY_PATTERN = Pattern.compile("^classes[0-9]*\\.dex$");
+    private static final String DEFAULT_PACKAGE = "net.christianbeier.droidvnc_ng";
+
+    /** su can drop to uid 1000 with the network groups itself (Magisk, KernelSU, APatch). */
+    private static final int SU_MODE_GROUPS = 1;
+    /** su only offers a root shell (SuperSU, AOSP su); the daemon drops privileges itself. */
+    private static final int SU_MODE_ROOT = 2;
+
+    private static String sSuPath;
+    private static int sSuMode;
 
     /** Millisecond timestamp of the last start request, to ignore duplicates. */
     private static long sLastStartAt;
@@ -80,7 +89,64 @@ public final class RootLauncher {
      * granted the request. Blocks until the su prompt has been answered.
      */
     public static boolean isRootAvailable() {
-        return runAndWait(new String[]{"su", "-c", "id"}, 30000).contains("uid=0");
+        final String su = findSu();
+        if (su == null) {
+            return false;
+        }
+        return runAndWait(new String[]{su, "-c", "id"}, 30000).contains("uid=0");
+    }
+
+    /**
+     * Finds an su binary that actually works. Magisk/KernelSU/APatch install su into
+     * /system/bin, older SuperSU roots use /system/xbin, /sbin or /su/bin.
+     */
+    private static String findSu() {
+        if (sSuPath != null) {
+            return sSuPath;
+        }
+        final String[] candidates = {"su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su"};
+        for (String candidate : candidates) {
+            if (!"su".equals(candidate) && !new File(candidate).canExecute()) {
+                continue;
+            }
+            final String output = runAndWait(new String[]{candidate, "-c", "id"}, 30000);
+            if (output.contains("uid=0")) {
+                sSuPath = candidate;
+                Log.i(TAG, "su: " + candidate);
+                return candidate;
+            }
+            if (!output.isEmpty()) {
+                // The binary exists but did not give us root (denied, not granted yet or a
+                // strange su). Trying the other paths would only pop another prompt.
+                Log.w(TAG, "su (" + candidate + ") did not return uid=0: " + output.trim());
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Probes which way the installed su lets us become uid 1000 with the network groups.
+     */
+    private static int detectSuMode(String su) {
+        if (sSuMode != 0) {
+            return sSuMode;
+        }
+        final String grouped = runAndWait(new String[]{
+                su, "-g", "1000", "-G", "3003", "-G", "3004", "1000", "-c", "id"}, 15000);
+        if (grouped.contains("uid=1000") && grouped.contains("gid=1000") && grouped.contains("3003")) {
+            sSuMode = SU_MODE_GROUPS;
+            Log.i(TAG, "su mode: drop to uid 1000 with network groups");
+            return sSuMode;
+        }
+        final String root = runAndWait(new String[]{su, "-c", "id"}, 15000);
+        if (root.contains("uid=0")) {
+            sSuMode = SU_MODE_ROOT;
+            Log.i(TAG, "su mode: root shell, the daemon drops privileges itself");
+            return sSuMode;
+        }
+        Log.w(TAG, "no usable su mode");
+        return 0;
     }
 
     /**
@@ -105,6 +171,16 @@ public final class RootLauncher {
         final Defaults defaults = new Defaults(context);
         final int port = prefs.getInt(Constants.PREFS_KEY_SETTINGS_PORT, defaults.getPort());
 
+        final String su = findSu();
+        if (su == null) {
+            Log.e(TAG, "no working su binary");
+            return false;
+        }
+        final int suMode = detectSuMode(su);
+        if (suMode == 0) {
+            return false;
+        }
+
         // BOOT_COMPLETED and a user press can race, and a second supervisor would fight the
         // first one for the port - ignore a duplicate request for a server that is up.
         if (port == sLastStartPort && System.currentTimeMillis() - sLastStartAt < 30000
@@ -127,7 +203,8 @@ public final class RootLauncher {
             }
             extractDexFiles(context.getPackageCodePath(), dexDir);
             writeScript(filesDir, "root-launch.sh",
-                    buildLaunchScript(filesDir, port, escapeForSed(password), scaling));
+                    buildLaunchScript(filesDir, port, escapeForSed(password), scaling, su, suMode,
+                            packageNameFor(context)));
             writeScript(filesDir, "root-stop.sh", buildStopScript());
         } catch (IOException e) {
             Log.e(TAG, "cannot prepare the root payload", e);
@@ -140,7 +217,7 @@ public final class RootLauncher {
         try {
             // Deliberately not waited for: the script stays alive as the supervisor of the
             // server, so this process runs for as long as the server does.
-            new ProcessBuilder("su", "-c", "sh " + script.getAbsolutePath())
+            new ProcessBuilder(su, "-c", "sh " + script.getAbsolutePath())
                     .redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.appendTo(new File(context.getCacheDir(), "root-launch.log")))
                     .start();
@@ -174,7 +251,12 @@ public final class RootLauncher {
         final int port = PreferenceManager.getDefaultSharedPreferences(context)
                 .getInt(Constants.PREFS_KEY_SETTINGS_PORT, new Defaults(context).getPort());
 
-        final String output = runAndWait(new String[]{"su", "-c", "sh " + new File(filesDir, "root-stop.sh").getAbsolutePath()}, 30000);
+        final String su = findSu();
+        if (su == null) {
+            Log.e(TAG, "no working su binary");
+            return false;
+        }
+        final String output = runAndWait(new String[]{su, "-c", "sh " + new File(filesDir, "root-stop.sh").getAbsolutePath()}, 30000);
         Log.i(TAG, "stop: " + output.trim());
 
         for (int i = 0; i < 40; i++) {
@@ -224,21 +306,45 @@ public final class RootLauncher {
         script.setExecutable(true, false);
     }
 
+    private static String packageNameFor(Context context) {
+        final String pkg = context.getPackageName();
+        return pkg == null || pkg.isEmpty() ? DEFAULT_PACKAGE : pkg;
+    }
+
     /**
      * The settings of the app are the source of truth while the app drives the server, so the
      * config file is updated from the preferences on every start. The desktop name is left alone,
      * it can only be edited in the config file.
      */
-    private static String buildLaunchScript(File filesDir, int port, String password, float scaling) {
+    private static String buildLaunchScript(File filesDir, int port, String password, float scaling,
+                                            String su, int suMode, String pkg) {
+        final String serve = suMode == SU_MODE_ROOT
+                ? "  " + su + " -c \"cd $BASE && CLASSPATH='$CP' LD_LIBRARY_PATH=$BASE/lib exec $APP"
+                + " -Djava.library.path=$BASE/lib /system/bin $CLS serve --config=$CONF --pkg=$PKG\" >> $LOG 2>&1\n"
+                : "  " + su + " -g 1000 -G 3003 -G 3004 1000 -c \"cd $BASE && CLASSPATH='$CP'"
+                + " LD_LIBRARY_PATH=$BASE/lib exec $APP -Djava.library.path=$BASE/lib /system/bin $CLS serve"
+                + " --config=$CONF --pkg=$PKG\" >> $LOG 2>&1\n";
         return "#!/system/bin/sh\n"
                 + "BASE=" + BASE_DIR + "\n"
                 + "LOG=$BASE/boot.log\n"
                 + "CLS=" + DAEMON_CLASS + "\n"
+                + "PKG=" + pkg + "\n"
+                + "APP=/system/bin/app_process\n"
+                + "if [ ! -x \"$APP\" ]; then\n"
+                + "  if [ -x /system/bin/app_process64 ]; then APP=/system/bin/app_process64\n"
+                + "  elif [ -x /system/bin/app_process32 ]; then APP=/system/bin/app_process32\n"
+                + "  fi\n"
+                + "fi\n"
                 + "if [ -f $BASE/supervisor.pid ]; then\n"
                 + "  OTHER=$(cat $BASE/supervisor.pid 2>/dev/null)\n"
                 + "  if [ -n \"$OTHER\" ] && [ \"$OTHER\" != \"$$\" ] && kill -0 $OTHER 2>/dev/null; then\n"
-                + "    echo \"$(date) supervisor $OTHER is already running, not starting another\" >> $LOG\n"
-                + "    exit 0\n"
+                + "    CMD=$(tr '\\0' ' ' < /proc/$OTHER/cmdline 2>/dev/null)\n"
+                + "    case \"$CMD\" in\n"
+                + "      *root-launch.sh*)\n"
+                + "        echo \"$(date) supervisor $OTHER is already running, not starting another\" >> $LOG\n"
+                + "        exit 0\n"
+                + "        ;;\n"
+                + "    esac\n"
                 + "  fi\n"
                 + "  rm -f $BASE/supervisor.pid\n"
                 + "fi\n"
@@ -255,15 +361,18 @@ public final class RootLauncher {
                 + "fi\n"
                 + "chmod 644 $CONF 2>>$LOG\n"
                 + "CP=$(ls $BASE/dex/*.dex | tr '\\n' ':')\n"
-                + "CLASSPATH=$CP /system/bin/app_process /system/bin $CLS prepare >> $LOG 2>&1\n"
+                + "CLASSPATH=$CP LD_LIBRARY_PATH=$BASE/lib $APP /system/bin $CLS prepare --config=$CONF --pkg=$PKG >> $LOG 2>&1\n"
                 + "PREP=$?\n"
                 + "chmod -R a+rX $BASE/lib $BASE/novnc 2>/dev/null\n"
                 + "echo \"=== $(date) app-launched supervisor uid=$(id -u) prepare=$PREP\" >> $LOG\n"
+                + "if [ \"$PREP\" != 0 ]; then\n"
+                + "  echo \"$(date) prepare failed rc=$PREP, not starting the server\" >> $LOG\n"
+                + "  exit 1\n"
+                + "fi\n"
                 + "echo $$ > $BASE/supervisor.pid\n"
                 + "chmod 644 $BASE/supervisor.pid\n"
                 + "while true; do\n"
-                + "  su -g 1000 -G 3003 -G 3004 1000 -c \"cd $BASE && CLASSPATH='$CP' exec /system/bin/app_process"
-                + " -Djava.library.path=$BASE/lib /system/bin $CLS serve\" >> $LOG 2>&1\n"
+                + serve
                 + "  echo \"daemon exited rc=$? at $(date), restarting in 5s\" >> $LOG\n"
                 + "  sleep 5\n"
                 + "done\n";
@@ -275,8 +384,17 @@ public final class RootLauncher {
     private static String buildStopScript() {
         return "#!/system/bin/sh\n"
                 + "BASE=" + BASE_DIR + "\n"
-                + "if [ -f $BASE/supervisor.pid ]; then kill $(cat $BASE/supervisor.pid) 2>/dev/null; fi\n"
-                + "if [ -f $BASE/daemon.pid ]; then kill $(cat $BASE/daemon.pid) 2>/dev/null; fi\n"
+                + "kill_matching() {\n"
+                + "  [ -f \"$1\" ] || return 0\n"
+                + "  P=$(cat \"$1\" 2>/dev/null)\n"
+                + "  [ -n \"$P\" ] || return 0\n"
+                + "  C=$(tr '\\0' ' ' < /proc/$P/cmdline 2>/dev/null)\n"
+                + "  case \"$C\" in\n"
+                + "    *\"$2\"*) kill \"$P\" 2>/dev/null ;;\n"
+                + "  esac\n"
+                + "}\n"
+                + "kill_matching $BASE/supervisor.pid root-launch.sh\n"
+                + "kill_matching $BASE/daemon.pid RootDaemon\n"
                 + "sleep 1\n"
                 + "rm -f $BASE/supervisor.pid $BASE/daemon.pid\n";
     }

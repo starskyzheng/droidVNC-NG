@@ -35,10 +35,10 @@ final class RootInput implements InputSink {
     private final KeyCharacterMap mCharmap =
             KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
-    private final int mDisplayWidth;
-    private final int mDisplayHeight;
-    private final int mFramebufferWidth;
-    private final int mFramebufferHeight;
+    private volatile int mDisplayWidth;
+    private volatile int mDisplayHeight;
+    private volatile int mFramebufferWidth;
+    private volatile int mFramebufferHeight;
 
     private final ExecutorService mGestures = Executors.newSingleThreadExecutor();
 
@@ -60,13 +60,27 @@ final class RootInput implements InputSink {
                 + " framebuffer " + framebufferWidth + "x" + framebufferHeight);
     }
 
+    /** Rotation / resolution changes: the framebuffer is rebuilt and VNC coordinates map anew. */
+    void setGeometry(int displayWidth, int displayHeight, int framebufferWidth, int framebufferHeight) {
+        mDisplayWidth = displayWidth;
+        mDisplayHeight = displayHeight;
+        mFramebufferWidth = framebufferWidth;
+        mFramebufferHeight = framebufferHeight;
+        Log.i(TAG, "input geometry: display " + displayWidth + "x" + displayHeight
+                + " framebuffer " + framebufferWidth + "x" + framebufferHeight);
+    }
+
     @Override
     public void onPointerEvent(int buttonMask, int x, int y, long client) {
-        if (mFramebufferWidth <= 0 || mDisplayWidth <= 0) {
+        final int displayWidth = mDisplayWidth;
+        final int displayHeight = mDisplayHeight;
+        final int framebufferWidth = mFramebufferWidth;
+        final int framebufferHeight = mFramebufferHeight;
+        if (framebufferWidth <= 0 || displayWidth <= 0 || framebufferHeight <= 0) {
             return;
         }
-        final int px = clamp((int) ((long) x * mDisplayWidth / mFramebufferWidth), 0, mDisplayWidth - 1);
-        final int py = clamp((int) ((long) y * mDisplayHeight / mFramebufferHeight), 0, mDisplayHeight - 1);
+        final int px = clamp((int) ((long) x * displayWidth / framebufferWidth), 0, displayWidth - 1);
+        final int py = clamp((int) ((long) y * displayHeight / framebufferHeight), 0, displayHeight - 1);
 
         if ((buttonMask & 1) != 0) {
             // left button: press, drag, release

@@ -28,6 +28,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <grp.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "rfb/rfb.h"
 
 #define TAG "droidvnc-ng (native)"
@@ -73,6 +76,38 @@ static double getTime()
         return 0.0;
     else
         return (double) tv.tv_sec + ((double) tv.tv_usec / 1000000.);
+}
+
+/*
+ * Supplementary groups for the root fallback path (su without -g/-G). android.system.Os
+ * has no setgroups(). Returns 0 on success, errno otherwise.
+ */
+JNIEXPORT jint JNICALL Java_net_christianbeier_droidvnc_1ng_root_RootDaemon_nativeSetGroups(
+        JNIEnv *env, __unused jclass clazz, jintArray gids) {
+    if (!gids) {
+        return EINVAL;
+    }
+    jsize count = (*env)->GetArrayLength(env, gids);
+    if (count < 0) {
+        return EINVAL;
+    }
+    jint *values = (*env)->GetIntArrayElements(env, gids, NULL);
+    if (!values) {
+        return ENOMEM;
+    }
+    gid_t *list = (gid_t *) malloc(sizeof(gid_t) * (count > 0 ? (size_t) count : 1));
+    if (!list) {
+        (*env)->ReleaseIntArrayElements(env, gids, values, JNI_ABORT);
+        return ENOMEM;
+    }
+    for (jsize i = 0; i < count; i++) {
+        list[i] = (gid_t) values[i];
+    }
+    int rc = setgroups((size_t) count, list);
+    int err = rc == 0 ? 0 : errno;
+    free(list);
+    (*env)->ReleaseIntArrayElements(env, gids, values, JNI_ABORT);
+    return err;
 }
 
 /*
@@ -585,6 +620,17 @@ JNIEXPORT jboolean JNICALL Java_net_christianbeier_droidvnc_1ng_MainService_vncU
     if(!theScreen || !theScreen->frameBuffer || !backBuffer || !cBuf || bufSize < 0)
         return JNI_FALSE;
 
+    int rowSize = theScreen->width * 4; // pixelStride is always 4 for us
+    if(theScreen->height <= 0 || rowStride < rowSize)
+        return JNI_FALSE;
+    jlong needed = (jlong) rowSize + (jlong) (theScreen->height - 1) * rowStride;
+    if(bufSize < needed) {
+        __android_log_print(ANDROID_LOG_ERROR, TAG,
+                            "vncUpdateFramebuffer: buffer %lld < %lld (screen %dx%d, rowStride %d), dropping stale frame",
+                            (long long) bufSize, (long long) needed, theScreen->width, theScreen->height, rowStride);
+        return JNI_FALSE;
+    }
+
     /*
       Copy new frame to back buffer.
     */
@@ -594,7 +640,6 @@ JNIEXPORT jboolean JNICALL Java_net_christianbeier_droidvnc_1ng_MainService_vncU
     // Copy row by row, skipping padding bytes
     char *src = (char *)cBuf;
     char *dest = backBuffer;
-    int rowSize = theScreen->width * 4; // pixelStride is always 4 for us
     for(int y = 0; y < theScreen->height; y++) {
         memcpy(dest, src, rowSize);
         src += rowStride;

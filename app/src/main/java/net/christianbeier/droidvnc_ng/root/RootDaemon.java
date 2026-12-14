@@ -3,6 +3,8 @@ package net.christianbeier.droidvnc_ng.root;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.system.Os;
@@ -19,7 +21,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -60,7 +64,7 @@ public final class RootDaemon {
 
     private static final String TAG = "RootVnc";
 
-    private static final String PKG = "net.christianbeier.droidvnc_ng";
+    private static final String DEFAULT_PACKAGE = "net.christianbeier.droidvnc_ng";
     /** World traversable: /data/adb itself is 0700 and not traversable for uid 1000. */
     private static final String BASE_DIR = "/data/local/tmp/droidvnc-root";
     private static final String LIB_DIR = BASE_DIR + "/lib";
@@ -77,9 +81,12 @@ public final class RootDaemon {
     public static void main(String[] args) {
         boolean prepareOnly = args.length > 0 && "prepare".equals(args[0]);
         String configPath = CONFIG_FILE;
+        String pkg = DEFAULT_PACKAGE;
         for (String arg : args) {
             if (arg.startsWith("--config=")) {
                 configPath = arg.substring("--config=".length());
+            } else if (arg.startsWith("--pkg=")) {
+                pkg = arg.substring("--pkg=".length());
             }
         }
 
@@ -96,8 +103,11 @@ public final class RootDaemon {
         }
 
         if (prepareOnly) {
-            prepareRuntime(context);
-            Log.i(TAG, "prepare done");
+            boolean ok = prepareRuntime(context, pkg);
+            Log.i(TAG, "prepare done ok=" + ok);
+            if (!ok) {
+                System.exit(1);
+            }
             return;
         }
 
@@ -105,7 +115,11 @@ public final class RootDaemon {
             // Convenience for a plain "start as root" launch. A service.d script normally
             // starts the server through su with the right gid/groups already, because this
             // drop needs CAP_SETGID, which some su implementations drop.
-            prepareRuntime(context);
+            if (!prepareRuntime(context, pkg)) {
+                Log.e(TAG, "runtime preparation failed, exiting");
+                System.exit(1);
+                return;
+            }
             trySetGroups(EXTRA_GIDS);
             try {
                 Os.setgid(SYSTEM_UID);
@@ -114,6 +128,11 @@ public final class RootDaemon {
                         + " selinux=" + selinuxContext());
             } catch (Throwable t) {
                 Log.e(TAG, "setuid(" + SYSTEM_UID + ") failed: " + t);
+            }
+            if (Os.getuid() != SYSTEM_UID) {
+                Log.e(TAG, "still uid=" + Os.getuid() + " after dropping privileges, exiting");
+                System.exit(6);
+                return;
             }
         } else {
             Log.i(TAG, "already uid=" + Os.getuid() + " gid=" + Os.getgid()
@@ -155,16 +174,69 @@ public final class RootDaemon {
             return;
         }
 
-        InputService.setRootInputSink(new RootInput(metrics.widthPixels, metrics.heightPixels,
-                framebufferWidth, framebufferHeight));
+        final RootInput rootInput = new RootInput(metrics.widthPixels, metrics.heightPixels,
+                framebufferWidth, framebufferHeight);
+        InputService.setRootInputSink(rootInput);
 
-        RootCapture capture = new RootCapture(displayManager, framebufferWidth, framebufferHeight,
-                metrics.densityDpi);
+        final DisplayManager dm = displayManager;
+        final DisplayMetrics currentMetrics = metrics;
+        final Config cfg = config;
+        final RootCapture[] captureHolder = new RootCapture[1];
+        RootCapture capture = new RootCapture(dm, framebufferWidth, framebufferHeight,
+                currentMetrics.densityDpi);
         if (!capture.start()) {
             MainService.vncStopServer();
             System.exit(5);
             return;
         }
+        captureHolder[0] = capture;
+
+        // Rotation / resolution / density changes: the framebuffer geometry is fixed at start,
+        // so rebuild capture and framebuffer when the default display changes.
+        dm.registerDisplayListener(new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) {
+            }
+
+            @Override
+            public void onDisplayRemoved(int displayId) {
+            }
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY) {
+                    return;
+                }
+                Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                if (d == null) {
+                    return;
+                }
+                DisplayMetrics m = new DisplayMetrics();
+                d.getRealMetrics(m);
+                int nw = Math.max(1, (int) (m.widthPixels * cfg.scaling));
+                int nh = Math.max(1, (int) (m.heightPixels * cfg.scaling));
+                if (nw == captureHolder[0].getWidth() && nh == captureHolder[0].getHeight()
+                        && m.widthPixels == currentMetrics.widthPixels
+                        && m.heightPixels == currentMetrics.heightPixels
+                        && m.densityDpi == currentMetrics.densityDpi) {
+                    return;
+                }
+                Log.i(TAG, "display changed: " + m.widthPixels + "x" + m.heightPixels
+                        + " density=" + m.densityDpi + ", new framebuffer " + nw + "x" + nh);
+                currentMetrics.setTo(m);
+                synchronized (RootCapture.class) {
+                    captureHolder[0].stop();
+                    MainService.vncNewFramebuffer(nw, nh);
+                    rootInput.setGeometry(m.widthPixels, m.heightPixels, nw, nh);
+                    RootCapture next = new RootCapture(dm, nw, nh, m.densityDpi);
+                    if (next.start()) {
+                        captureHolder[0] = next;
+                    } else {
+                        Log.e(TAG, "capture restart failed after display change");
+                    }
+                }
+            }
+        }, new Handler(Looper.getMainLooper()));
 
         // LibVNCServer binds the HTTP (noVNC) server to port - 100 when httpPort is 0, see
         // rfbHttpInitSockets(). Ports <= 100 therefore come without a web client.
@@ -235,20 +307,22 @@ public final class RootDaemon {
         }
     }
 
-    /**
-     * {@code android.system.Os} has no {@code setgroups(int[])} but libcore's implementation does.
-     * Only a best effort: the normal path gets the groups from {@code su -G}.
-     */
+    /** {@code android.system.Os} has no {@code setgroups(int[])}, so this is a small JNI helper. */
+    private static native int nativeSetGroups(int[] gids);
+
     private static void trySetGroups(int[] gids) {
         try {
-            Class<?> libcore = Class.forName("libcore.io.Libcore");
-            Object os = libcore.getField("os").get(null);
-            os.getClass().getMethod("setgroups", int[].class).invoke(os, (Object) gids);
+            System.loadLibrary("droidvnc-ng");
+            int rc = nativeSetGroups(gids);
             StringBuilder sb = new StringBuilder();
             for (int gid : gids) {
                 sb.append(sb.length() == 0 ? "" : ",").append(gid);
             }
-            Log.i(TAG, "supplementary groups set: " + sb);
+            if (rc == 0) {
+                Log.i(TAG, "supplementary groups set: " + sb);
+            } else {
+                Log.w(TAG, "native setgroups(" + sb + ") failed: errno=" + rc);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "setgroups failed (socket creation may be denied): " + t);
         }
@@ -273,68 +347,210 @@ public final class RootDaemon {
      * Root-only: pull the native lib and the noVNC web client out of the installed APK into a
      * world readable directory tree, so the uid 1000 server can load/serve them.
      */
-    private static void prepareRuntime(Context context) {
+    private static boolean prepareRuntime(Context context, String requestedPackage) {
         try {
             mkdirs(BASE_DIR);
             mkdirs(LIB_DIR);
             mkdirs(NOVNC_DIR);
 
+            String pkg = requestedPackage;
+            if (pkg == null || pkg.isEmpty()) {
+                pkg = context.getPackageName();
+            }
+            if (pkg == null || pkg.isEmpty()) {
+                pkg = DEFAULT_PACKAGE;
+            }
+
+            // The server runs as uid 1000 but this directory is owned by root (created by the
+            // prepare run), so the pid file has to be prepared writable for it.
+            File pidFile = new File(BASE_DIR, "daemon.pid");
+            if (!pidFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                pidFile.createNewFile();
+            }
+            //noinspection ResultOfMethodCallIgnored
+            pidFile.setReadable(true, false);
+            //noinspection ResultOfMethodCallIgnored
+            pidFile.setWritable(true, false);
+
+            ApplicationInfo appInfo = null;
             String apk = null;
             try {
-                ApplicationInfo appInfo = context.getPackageManager()
-                        .getApplicationInfo(PKG, 0);
+                appInfo = context.getPackageManager().getApplicationInfo(pkg, 0);
                 apk = appInfo.sourceDir;
             } catch (Throwable t) {
-                Log.w(TAG, "getApplicationInfo(" + PKG + ") failed: " + t);
+                Log.w(TAG, "getApplicationInfo(" + pkg + ") failed: " + t);
             }
             if (apk == null) {
                 Log.e(TAG, "app APK not found, cannot extract native lib");
-                return;
+                return false;
             }
-            Log.i(TAG, "app apk: " + apk);
+            Log.i(TAG, "app apk: " + apk + ", nativeLibraryDir="
+                    + (appInfo == null ? null : appInfo.nativeLibraryDir));
+
+            boolean libOk = prepareNativeLib(appInfo, apk);
+            int novncCount = 0;
 
             ZipFile zip = new ZipFile(apk);
             try {
-                extractEntry(zip, "lib/arm64-v8a/libdroidvnc-ng.so",
-                        LIB_DIR + "/libdroidvnc-ng.so");
-                extractDir(zip, "assets/novnc/", NOVNC_DIR);
+                novncCount = extractDir(zip, "assets/novnc/", NOVNC_DIR);
             } finally {
                 zip.close();
             }
             normalizePermissions(new File(NOVNC_DIR));
             normalizePermissions(new File(LIB_DIR));
-            Log.i(TAG, "runtime prepared under " + BASE_DIR);
+            Log.i(TAG, "runtime prepared under " + BASE_DIR + " (nativeLib=" + libOk
+                    + ", noVNC=" + novncCount + ")");
+            return libOk && novncCount > 0;
         } catch (Throwable t) {
             Log.e(TAG, "prepareRuntime failed", t);
+            return false;
         }
     }
 
-    private static void extractEntry(ZipFile zip, String entryName, String destination)
-            throws Exception {
-        ZipEntry entry = zip.getEntry(entryName);
-        if (entry == null) {
-            Log.w(TAG, "missing zip entry " + entryName);
-            return;
-        }
-        File file = new File(destination);
-        mkdirs(file.getParentFile().getAbsolutePath());
-        InputStream in = zip.getInputStream(entry);
-        try {
-            FileOutputStream out = new FileOutputStream(file);
-            try {
-                copy(in, out);
-            } finally {
-                out.close();
+    /**
+     * Copies the native lib for this process' ABI. The app's extracted native lib dir is tried
+     * first (it is the only place a split APK's libs are guaranteed to be), the APK itself is
+     * the fallback and also covers the single-APK case.
+     */
+    private static boolean prepareNativeLib(ApplicationInfo appInfo, String apk) {
+        final boolean is64 = isProcess64Bit();
+        final File dest = new File(LIB_DIR, "libdroidvnc-ng.so");
+
+        if (appInfo != null && appInfo.nativeLibraryDir != null) {
+            File source = new File(appInfo.nativeLibraryDir, "libdroidvnc-ng.so");
+            if (source.isFile()) {
+                if (!matchesProcessBitness(source, is64)) {
+                    Log.w(TAG, "nativeLibraryDir lib has wrong bitness: " + source);
+                } else {
+                    try {
+                        copyFile(source, dest);
+                        Log.i(TAG, "copied native lib from " + source + " -> " + dest
+                                + " (" + dest.length() + " B)");
+                        return true;
+                    } catch (Throwable t) {
+                        Log.w(TAG, "cannot copy " + source + ": " + t);
+                    }
+                }
             }
-        } finally {
-            in.close();
+        }
+
+        try (ZipFile zip = new ZipFile(apk)) {
+            for (String abi : candidateAbis(is64)) {
+                String entryName = "lib/" + abi + "/libdroidvnc-ng.so";
+                if (!extractEntry(zip, entryName, dest)) {
+                    continue;
+                }
+                if (!matchesProcessBitness(dest, is64)) {
+                    Log.w(TAG, "apk lib " + entryName + " has wrong bitness, skipping");
+                    //noinspection ResultOfMethodCallIgnored
+                    dest.delete();
+                    continue;
+                }
+                Log.i(TAG, "extracted native lib " + entryName + " -> " + dest
+                        + " (" + dest.length() + " B)");
+                return true;
+            }
+            Log.e(TAG, "no native lib for abi " + java.util.Arrays.toString(candidateAbis(is64))
+                    + " (process64=" + is64 + ")");
+        } catch (Throwable t) {
+            Log.e(TAG, "native lib extraction failed", t);
+        }
+        return false;
+    }
+
+    private static String[] candidateAbis(boolean is64) {
+        List<String> out = new ArrayList<>();
+        if (Build.SUPPORTED_ABIS != null) {
+            for (String abi : Build.SUPPORTED_ABIS) {
+                if (abi == null) {
+                    continue;
+                }
+                if (abi.contains("64") == is64) {
+                    out.add(abi);
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            String arch = System.getProperty("os.arch");
+            String fallback = null;
+            if ("aarch64".equals(arch)) {
+                fallback = "arm64-v8a";
+            } else if ("x86_64".equals(arch)) {
+                fallback = "x86_64";
+            } else if (arch != null && (arch.startsWith("arm") || "armv8l".equals(arch))) {
+                fallback = "armeabi-v7a";
+            } else if (arch != null && (arch.equals("i686") || arch.equals("i386") || arch.equals("x86"))) {
+                fallback = "x86";
+            } else if (arch != null && arch.startsWith("riscv")) {
+                fallback = "riscv64";
+            }
+            if (fallback != null) {
+                out.add(fallback);
+            }
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static boolean isProcess64Bit() {
+        try {
+            return android.os.Process.is64Bit();
+        } catch (Throwable ignored) {
+            try (FileInputStream in = new FileInputStream("/proc/self/exe")) {
+                byte[] hdr = new byte[5];
+                return in.read(hdr) == 5 && hdr[0] == 0x7f && hdr[1] == 'E'
+                        && hdr[2] == 'L' && hdr[3] == 'F' && hdr[4] == 2;
+            } catch (Throwable t) {
+                String arch = System.getProperty("os.arch");
+                return arch != null && (arch.contains("64") || arch.equals("aarch64"));
+            }
+        }
+    }
+
+    private static boolean matchesProcessBitness(File file, boolean is64) {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] hdr = new byte[5];
+            if (in.read(hdr) < 5 || hdr[0] != 0x7f || hdr[1] != 'E'
+                    || hdr[2] != 'L' || hdr[3] != 'F') {
+                return false;
+            }
+            return hdr[4] == (is64 ? 2 : 1);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static void copyFile(File source, File dest) throws Exception {
+        mkdirs(dest.getParent());
+        try (InputStream in = new FileInputStream(source);
+             FileOutputStream out = new FileOutputStream(dest)) {
+            copy(in, out);
         }
         //noinspection ResultOfMethodCallIgnored
-        file.setReadable(true, false);
-        Log.i(TAG, "extracted " + entryName + " -> " + destination + " (" + file.length() + " B)");
+        dest.setReadable(true, false);
     }
 
-    private static void extractDir(ZipFile zip, String prefix, String destinationDir)
+    private static boolean extractEntry(ZipFile zip, String entryName, File destination) {
+        ZipEntry entry = zip.getEntry(entryName);
+        if (entry == null) {
+            return false;
+        }
+        try {
+            mkdirs(destination.getParent());
+            try (InputStream in = zip.getInputStream(entry);
+                 FileOutputStream out = new FileOutputStream(destination)) {
+                copy(in, out);
+            }
+            //noinspection ResultOfMethodCallIgnored
+            destination.setReadable(true, false);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "cannot extract " + entryName + ": " + t);
+            return false;
+        }
+    }
+
+    private static int extractDir(ZipFile zip, String prefix, String destinationDir)
             throws Exception {
         Enumeration<? extends ZipEntry> entries = zip.entries();
         int count = 0;
@@ -361,6 +577,7 @@ public final class RootDaemon {
             count++;
         }
         Log.i(TAG, "extracted " + count + " noVNC assets into " + destinationDir);
+        return count;
     }
 
     /**

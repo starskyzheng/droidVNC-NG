@@ -31,6 +31,7 @@ final class RootCapture implements ImageReader.OnImageAvailableListener {
 
     private ImageReader mImageReader;
     private VirtualDisplay mVirtualDisplay;
+    private volatile boolean mStopped;
     private int mFrames;
     private long mLastFrameAt;
 
@@ -48,6 +49,7 @@ final class RootCapture implements ImageReader.OnImageAvailableListener {
      */
     boolean start() {
         try {
+            mStopped = false;
             mImageReader = ImageReader.newInstance(mWidth, mHeight, PixelFormat.RGBA_8888, 2);
             mImageReader.setOnImageAvailableListener(this, null);
             mVirtualDisplay = mDisplayManager.createVirtualDisplay("droidvnc-root",
@@ -69,6 +71,7 @@ final class RootCapture implements ImageReader.OnImageAvailableListener {
     }
 
     void stop() {
+        mStopped = true;
         if (mVirtualDisplay != null) {
             mVirtualDisplay.release();
             mVirtualDisplay = null;
@@ -87,35 +90,50 @@ final class RootCapture implements ImageReader.OnImageAvailableListener {
         return mLastFrameAt;
     }
 
+    int getWidth() {
+        return mWidth;
+    }
+
+    int getHeight() {
+        return mHeight;
+    }
+
     @Override
     public void onImageAvailable(ImageReader reader) {
-        Image image = null;
-        try {
-            image = reader.acquireLatestImage();
-            if (image == null) {
+        // Serializes frames with the display-change handshake in RootDaemon, which holds the
+        // same class lock while it releases the old reader and installs a new framebuffer.
+        synchronized (RootCapture.class) {
+            if (mStopped) {
                 return;
             }
-            Image.Plane plane = image.getPlanes()[0];
-            ByteBuffer buffer = plane.getBuffer();
-            int rowStride = plane.getRowStride();
+            Image image = null;
+            try {
+                image = reader.acquireLatestImage();
+                if (image == null) {
+                    return;
+                }
+                Image.Plane plane = image.getPlanes()[0];
+                ByteBuffer buffer = plane.getBuffer();
+                int rowStride = plane.getRowStride();
 
-            // first frame of a new geometry (rotation, resolution change) needs a new framebuffer
-            if (mWidth != MainService.vncGetFramebufferWidth()
-                    || mHeight != MainService.vncGetFramebufferHeight()) {
-                MainService.vncNewFramebuffer(mWidth, mHeight);
-            }
-            MainService.vncUpdateFramebuffer(buffer, rowStride);
+                // first frame of a new geometry needs a new framebuffer
+                if (mWidth != MainService.vncGetFramebufferWidth()
+                        || mHeight != MainService.vncGetFramebufferHeight()) {
+                    MainService.vncNewFramebuffer(mWidth, mHeight);
+                }
+                MainService.vncUpdateFramebuffer(buffer, rowStride);
 
-            mLastFrameAt = System.currentTimeMillis();
-            int frames = ++mFrames;
-            if (frames == 1 || frames % 600 == 0) {
-                Log.i(TAG, "frames=" + frames + " rowStride=" + rowStride);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "onImageAvailable: " + t);
-        } finally {
-            if (image != null) {
-                image.close();
+                mLastFrameAt = System.currentTimeMillis();
+                int frames = ++mFrames;
+                if (frames == 1 || frames % 600 == 0) {
+                    Log.i(TAG, "frames=" + frames + " rowStride=" + rowStride);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "onImageAvailable: " + t);
+            } finally {
+                if (image != null) {
+                    image.close();
+                }
             }
         }
     }
